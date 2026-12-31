@@ -9,6 +9,7 @@ import WatchPartyStage from './WatchPartyStage.jsx';
 import Sidebar from './Sidebar.jsx';
 import ControlBar from './ControlBar.jsx';
 import ToastContainer from './Toast.jsx';
+import VoiceOverlay from './VoiceOverlay.jsx';
 
 const SERVER_URL = import.meta.env.VITE_SERVER_URL || undefined;
 
@@ -1249,6 +1250,15 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
               onNotify={pushToast}
             />
           )}
+
+          {/* Semi-hidden Discord-style PC voice overlay (stays visible in Fullscreen & Theater mode!) */}
+          <VoiceOverlay
+            participants={participants}
+            selfId={selfId}
+            mode={mode}
+            isFullscreen={isFullscreen}
+            containerRef={stageContainerRef}
+          />
         </main>
 
         {/* Collapsible Right Sidebar */}
