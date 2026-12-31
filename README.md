@@ -1,3 +1,13 @@
+---
+title: SyncStream
+emoji: 🎬
+colorFrom: indigo
+colorTo: green
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # SyncStream
 
 A real-time Watch Party and Game Streaming platform combining Discord-style screen sharing, voice/text chat, and Teleparty-style synchronized video playback.
