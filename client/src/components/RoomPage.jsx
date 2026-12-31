@@ -3,6 +3,10 @@ import { io } from 'socket.io-client';
 import { Volume2 } from 'lucide-react';
 import { RTC_CONFIG } from '../utils/iceServers.js';
 import { supportsScreenShare, supportsCameraShare } from '../utils/device.js';
+import {
+  STREAM_QUALITY_PRESETS,
+  DEFAULT_QUALITY_ID,
+} from '../utils/streamQuality.js';
 import TopBar from './TopBar.jsx';
 import ScreenShareStage from './ScreenShareStage.jsx';
 import WatchPartyStage from './WatchPartyStage.jsx';
@@ -66,11 +70,15 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
   const [deafened, setDeafened] = useState(false);
   const [localScreenStream, setLocalScreenStream] = useState(null);
   const [localShareKind, setLocalShareKind] = useState(null); // 'screen' | 'camera' | null
+  const [streamQuality, setStreamQuality] = useState(DEFAULT_QUALITY_ID);
   const [cameraFacing, setCameraFacing] = useState('environment');
   const [remoteScreenStreams, setRemoteScreenStreams] = useState({}); // { [sharerId]: MediaStream }
   const [remoteStreamVersion, setRemoteStreamVersion] = useState(0);
   const [remoteVoiceStreams, setRemoteVoiceStreams] = useState({}); // { [peerId]: MediaStream }
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+
+  const streamQualityRef = useRef(DEFAULT_QUALITY_ID);
+  streamQualityRef.current = streamQuality;
 
   const canScreenShare = supportsScreenShare();
   const canCameraShare = supportsCameraShare();
@@ -275,6 +283,37 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
     [closeVoicePeer]
   );
 
+  // Apply adaptive WebRTC bitrate/FPS/scale settings to a sender peer connection
+  const applyQualityToSenderPC = useCallback((pc, qualityId) => {
+    const preset = STREAM_QUALITY_PRESETS[qualityId] || STREAM_QUALITY_PRESETS[DEFAULT_QUALITY_ID];
+    const viewerCount = Math.max(1, screenSendPeersRef.current.size);
+    // Gently share upload bandwidth when multiple friends watch simultaneously
+    const multiViewerFactor = viewerCount >= 4 ? 0.65 : viewerCount >= 3 ? 0.8 : 1.0;
+    const effectiveBitrate = Math.round(preset.maxBitrate * multiViewerFactor);
+
+    pc.getSenders().forEach((sender) => {
+      if (typeof sender.getParameters !== 'function') return;
+      try {
+        const params = sender.getParameters();
+        if (sender.track?.kind === 'video') {
+          params.degradationPreference = preset.degradationPreference;
+          if (params.encodings && params.encodings[0]) {
+            params.encodings[0].maxFramerate = preset.maxFramerate;
+            params.encodings[0].maxBitrate = effectiveBitrate;
+            params.encodings[0].scaleResolutionDownBy = preset.scaleResolutionDownBy || 1.0;
+          }
+        } else if (sender.track?.kind === 'audio') {
+          if (params.encodings && params.encodings[0]) {
+            params.encodings[0].maxBitrate = 96_000;
+          }
+        }
+        sender.setParameters(params).catch(() => {});
+      } catch {
+        // browser may not support all parameters
+      }
+    });
+  }, []);
+
   // Create an outgoing screen-share PeerConnection (sharer -> viewer)
   const sendScreenOfferTo = useCallback(
     async (viewerId) => {
@@ -292,26 +331,35 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
         pc.addTrack(track, stream);
       });
 
-      // Prefer higher framerate for gaming streams & clean stereo bitrate for stream audio
-      pc.getSenders().forEach((sender) => {
-        if (typeof sender.getParameters !== 'function') return;
-        try {
-          const params = sender.getParameters();
-          if (sender.track?.kind === 'video') {
-            params.degradationPreference = 'maintain-framerate';
-            if (params.encodings && params.encodings[0]) {
-              params.encodings[0].maxFramerate = 60;
-              params.encodings[0].maxBitrate = 6_000_000;
-            }
-          } else if (sender.track?.kind === 'audio') {
-            if (params.encodings && params.encodings[0]) {
-              params.encodings[0].maxBitrate = 128_000;
-            }
+      // Prefer hardware-friendly H.264 / VP8 codecs for lower CPU & smoother recovery
+      try {
+        const transceivers = pc.getTransceivers();
+        const videoTransceiver = transceivers.find((t) => t.sender?.track?.kind === 'video');
+        if (videoTransceiver && typeof videoTransceiver.setCodecPreferences === 'function' && RTCRtpSender.getCapabilities) {
+          const caps = RTCRtpSender.getCapabilities('video');
+          if (caps?.codecs?.length) {
+            const preferred = [...caps.codecs].sort((a, b) => {
+              const rank = (c) => {
+                const m = (c.mimeType || '').toLowerCase();
+                if (m.includes('h264')) return 0;
+                if (m.includes('vp8')) return 1;
+                if (m.includes('vp9')) return 2;
+                return 3;
+              };
+              return rank(a) - rank(b);
+            });
+            videoTransceiver.setCodecPreferences(preferred);
           }
-          sender.setParameters(params).catch(() => {});
-        } catch {
-          // browser may not support all parameters
         }
+      } catch {
+        // ignore if unsupported
+      }
+
+      // Apply selected adaptive quality preset (default: balanced 720p30 @ 1.5 Mbps)
+      applyQualityToSenderPC(pc, streamQualityRef.current);
+      // Re-balance existing peers when viewer count grows
+      screenSendPeersRef.current.forEach((otherPc) => {
+        if (otherPc !== pc) applyQualityToSenderPC(otherPc, streamQualityRef.current);
       });
 
       pc.onicecandidate = (event) => {
@@ -348,7 +396,37 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
         console.error('[SyncStream] Screen share offer failed:', err);
       }
     },
-    [closeScreenSendPeer]
+    [closeScreenSendPeer, applyQualityToSenderPC]
+  );
+
+  // Live quality switch (instant — zero stream restart!)
+  const handleChangeStreamQuality = useCallback(
+    (qualityId) => {
+      const preset = STREAM_QUALITY_PRESETS[qualityId];
+      if (!preset) return;
+      setStreamQuality(qualityId);
+      streamQualityRef.current = qualityId;
+
+      // Apply live to local capture track constraints (best effort)
+      const videoTrack = localScreenStreamRef.current?.getVideoTracks?.()[0];
+      if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
+        videoTrack
+          .applyConstraints({
+            width: { max: preset.maxWidth },
+            height: { max: preset.maxHeight },
+            frameRate: { max: preset.maxFramerate },
+          })
+          .catch(() => {});
+      }
+
+      // Apply live to all outgoing viewer PeerConnections
+      screenSendPeersRef.current.forEach((pc) => {
+        applyQualityToSenderPC(pc, qualityId);
+      });
+
+      pushToast(`Stream quality set to ${preset.label}`, 'info', 2200);
+    },
+    [applyQualityToSenderPC, pushToast]
   );
 
   // Stop local screen sharing & tear down all outgoing screen PCs
@@ -1008,11 +1086,16 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
     }
 
     try {
+      const preset =
+        STREAM_QUALITY_PRESETS[streamQualityRef.current] ||
+        STREAM_QUALITY_PRESETS[DEFAULT_QUALITY_ID];
       let stream;
       try {
         stream = await navigator.mediaDevices.getDisplayMedia({
           video: {
-            frameRate: { ideal: 60, max: 60 },
+            width: { ideal: preset.maxWidth, max: 1920 },
+            height: { ideal: preset.maxHeight, max: 1080 },
+            frameRate: { ideal: preset.maxFramerate, max: preset.maxFramerate },
           },
           audio: {
             echoCancellation: false,
@@ -1026,7 +1109,7 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
         if (constraintErr?.name === 'NotAllowedError') throw constraintErr;
         // Fallback for browsers that reject advanced display audio constraints
         stream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: 60 },
+          video: { frameRate: { ideal: preset.maxFramerate } },
           audio: true,
         });
       }
@@ -1036,7 +1119,7 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
       const hasAudio = stream.getAudioTracks().length > 0;
       pushToast(
         hasAudio
-          ? 'Sharing screen at 60 FPS with audio!'
+          ? `Sharing at ${preset.label} with audio!`
           : 'No audio captured! Re-share a Chrome Tab or Entire Screen and check "Also share audio".',
         hasAudio ? 'success' : 'info',
         hasAudio ? 3000 : 5500
@@ -1214,6 +1297,8 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
               onSelectSharer={setSelectedSharerId}
               localStream={localScreenStream}
               localShareKind={localShareKind}
+              streamQuality={streamQuality}
+              onChangeQuality={handleChangeStreamQuality}
               remoteStreams={remoteScreenStreams}
               remoteStreamVersion={remoteStreamVersion}
               participants={participants}

@@ -84,6 +84,8 @@ export default function WatchPartyStage({
   const [syncBadge, setSyncBadge] = useState('synced'); // 'synced' | 'syncing' | 'drift'
   const [videoError, setVideoError] = useState('');
   const [ytLoading, setYtLoading] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const isBufferingRef = useRef(false);
 
   // Upload state
   const [uploadState, setUploadState] = useState(null); // { fileName, loaded, total, percent, status }
@@ -360,18 +362,22 @@ export default function WatchPartyStage({
       watchState.lastAction === 'resync' ||
       watchState.lastAction === 'reject';
 
-    // For heartbeats, only correct if drift exceeds threshold (prevents stutter!)
+    // For heartbeats, only correct if drift exceeds threshold AND viewer is not buffering
+    // (re-seeking while buffering empties the buffer and causes an endless stutter loop!)
     if (watchState.lastAction === 'heartbeat') {
       const targetTime = getExpectedTime(watchState);
       if (activeType === 'video' && htmlVideoRef.current) {
-        const drift = Math.abs((htmlVideoRef.current.currentTime || 0) - targetTime);
-        if (drift <= 1.8 && !htmlVideoRef.current.paused === watchState.playing) return;
+        const el = htmlVideoRef.current;
+        if (isBufferingRef.current || el.readyState < 3 || el.seeking) return;
+        const drift = Math.abs((el.currentTime || 0) - targetTime);
+        if (drift <= 3.5 && !el.paused === watchState.playing) return;
       } else if (activeType === 'youtube' && ytPlayerRef.current && ytReadyRef.current) {
         try {
           const cur = ytPlayerRef.current.getCurrentTime?.() || 0;
           const st = ytPlayerRef.current.getPlayerState?.();
+          if (st === window.YT?.PlayerState?.BUFFERING) return;
           const isPlaying = st === window.YT?.PlayerState?.PLAYING;
-          if (Math.abs(cur - targetTime) <= 2.0 && isPlaying === watchState.playing) return;
+          if (Math.abs(cur - targetTime) <= 3.5 && isPlaying === watchState.playing) return;
         } catch {
           return;
         }
@@ -854,22 +860,45 @@ export default function WatchPartyStage({
                   src={activeUrl}
                   controls={canControl}
                   playsInline
-                  preload="metadata"
+                  preload="auto"
                   muted={deafened}
                   onLoadedMetadata={() => applyStateToHtmlVideo(watchStateRef.current, true)}
+                  onWaiting={() => {
+                    isBufferingRef.current = true;
+                    setIsBuffering(true);
+                  }}
+                  onCanPlay={() => {
+                    isBufferingRef.current = false;
+                    setIsBuffering(false);
+                  }}
+                  onPlaying={() => {
+                    isBufferingRef.current = false;
+                    setIsBuffering(false);
+                  }}
                   onPlay={handleHtmlPlay}
                   onPause={handleHtmlPause}
                   onSeeked={handleHtmlSeeked}
                   onRateChange={handleHtmlRateChange}
-                  onError={() =>
+                  onError={() => {
+                    isBufferingRef.current = false;
+                    setIsBuffering(false);
                     setVideoError(
                       isUploadedVideo
                         ? 'Your browser could not decode this video format. Convert to MP4 (H.264/AAC) for universal desktop & mobile playback.'
                         : 'Unable to play this video URL. Make sure it is a direct MP4/WebM link that allows playback.'
-                    )
-                  }
+                    );
+                  }}
                   className="h-full w-full object-contain"
                 />
+              )}
+
+              {isBuffering && !videoError && activeType === 'video' && (
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/30 backdrop-blur-[1px]">
+                  <Loader2 className="h-8 w-8 animate-spin text-white drop-shadow" />
+                  <span className="rounded-full bg-black/70 px-3 py-1 text-xs font-medium text-white">
+                    Buffering...
+                  </span>
+                </div>
               )}
 
               {videoError && (

@@ -471,7 +471,11 @@ app.get('/api/uploads/:fileId', (req, res) => {
       return res.status(416).end();
     }
     const start = match[1] ? parseInt(match[1], 10) : 0;
-    const end = match[2] ? Math.min(parseInt(match[2], 10), fileSize - 1) : fileSize - 1;
+    // Cap open-ended range requests to 4 MB chunks so Cloudflare Tunnel streams smoothly
+    // and seeking never stalls on a giant open-ended response.
+    const MAX_STREAM_CHUNK = 4 * 1024 * 1024;
+    const requestedEnd = match[2] ? parseInt(match[2], 10) : start + MAX_STREAM_CHUNK - 1;
+    const end = Math.min(requestedEnd, fileSize - 1);
     if (start >= fileSize || start > end) {
       res.setHeader('Content-Range', `bytes */${fileSize}`);
       return res.status(416).end();
@@ -480,10 +484,14 @@ app.get('/api/uploads/:fileId', (req, res) => {
     res.status(206);
     res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
     res.setHeader('Content-Length', chunkSize);
-    fs.createReadStream(meta.filePath, { start, end }).pipe(res);
+    const stream = fs.createReadStream(meta.filePath, { start, end });
+    req.on('close', () => stream.destroy());
+    stream.pipe(res);
   } else {
     res.setHeader('Content-Length', fileSize);
-    fs.createReadStream(meta.filePath).pipe(res);
+    const stream = fs.createReadStream(meta.filePath);
+    req.on('close', () => stream.destroy());
+    stream.pipe(res);
   }
 });
 

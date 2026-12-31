@@ -15,7 +15,9 @@ import {
   Loader2,
   AlertTriangle,
   Smartphone,
+  Gauge,
 } from 'lucide-react';
+import { STREAM_QUALITY_LIST } from '../utils/streamQuality.js';
 
 export default function ScreenShareStage({
   sharerIds,
@@ -23,6 +25,8 @@ export default function ScreenShareStage({
   onSelectSharer,
   localStream,
   localShareKind,
+  streamQuality,
+  onChangeQuality,
   remoteStreams,
   remoteStreamVersion,
   participants,
@@ -410,6 +414,26 @@ export default function ScreenShareStage({
                   <SwitchCamera className="h-3.5 w-3.5" />
                   <span className="hidden sm:inline">Flip</span>
                 </button>
+              )}
+              {onChangeQuality && (
+                <div className="hidden items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#2b2d31] p-0.5 md:flex">
+                  <Gauge className="mx-1 h-3.5 w-3.5 text-[#949ba4]" />
+                  {STREAM_QUALITY_LIST.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => onChangeQuality(preset.id)}
+                      title={preset.desc}
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
+                        streamQuality === preset.id
+                          ? 'bg-[#5865f2] text-white'
+                          : 'text-[#949ba4] hover:bg-white/10 hover:text-white'
+                      }`}
+                    >
+                      {preset.shortLabel}
+                    </button>
+                  ))}
+                </div>
               )}
             </>
           ) : (
