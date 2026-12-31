@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { io } from 'socket.io-client';
 import { Volume2 } from 'lucide-react';
 import { RTC_CONFIG } from '../utils/iceServers.js';
+import { supportsScreenShare, supportsCameraShare } from '../utils/device.js';
 import TopBar from './TopBar.jsx';
 import ScreenShareStage from './ScreenShareStage.jsx';
 import WatchPartyStage from './WatchPartyStage.jsx';
@@ -63,9 +64,15 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
   const [muted, setMuted] = useState(true);
   const [deafened, setDeafened] = useState(false);
   const [localScreenStream, setLocalScreenStream] = useState(null);
+  const [localShareKind, setLocalShareKind] = useState(null); // 'screen' | 'camera' | null
+  const [cameraFacing, setCameraFacing] = useState('environment');
   const [remoteScreenStreams, setRemoteScreenStreams] = useState({}); // { [sharerId]: MediaStream }
+  const [remoteStreamVersion, setRemoteStreamVersion] = useState(0);
   const [remoteVoiceStreams, setRemoteVoiceStreams] = useState({}); // { [peerId]: MediaStream }
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+
+  const canScreenShare = supportsScreenShare();
+  const canCameraShare = supportsCameraShare();
 
   // Layout state
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -96,6 +103,7 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
   const screenSendIceRef = useRef(new Map()); // viewerId -> RTCIceCandidateInit[]
   const screenRecvPeersRef = useRef(new Map()); // sharerId -> RTCPeerConnection
   const screenRecvIceRef = useRef(new Map()); // sharerId -> RTCIceCandidateInit[]
+  const remoteScreenStreamObjsRef = useRef(new Map()); // sharerId -> persistent MediaStream (merges video + audio cleanly)
 
   // Speaking detection refs
   const audioCtxRef = useRef(null);
@@ -178,12 +186,14 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
       screenRecvPeersRef.current.delete(sharerId);
     }
     screenRecvIceRef.current.delete(sharerId);
+    remoteScreenStreamObjsRef.current.delete(sharerId);
     setRemoteScreenStreams((prev) => {
       if (!(sharerId in prev)) return prev;
       const next = { ...prev };
       delete next[sharerId];
       return next;
     });
+    setRemoteStreamVersion((v) => v + 1);
   }, []);
 
   // Helper to get or create audio transceiver sender on a voice PC
@@ -281,21 +291,27 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
         pc.addTrack(track, stream);
       });
 
-      // Prefer higher framerate for gaming streams
-      const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
-      if (videoSender && typeof videoSender.getParameters === 'function') {
+      // Prefer higher framerate for gaming streams & clean stereo bitrate for stream audio
+      pc.getSenders().forEach((sender) => {
+        if (typeof sender.getParameters !== 'function') return;
         try {
-          const params = videoSender.getParameters();
-          params.degradationPreference = 'maintain-framerate';
-          if (params.encodings && params.encodings[0]) {
-            params.encodings[0].maxFramerate = 60;
-            params.encodings[0].maxBitrate = 6_000_000;
+          const params = sender.getParameters();
+          if (sender.track?.kind === 'video') {
+            params.degradationPreference = 'maintain-framerate';
+            if (params.encodings && params.encodings[0]) {
+              params.encodings[0].maxFramerate = 60;
+              params.encodings[0].maxBitrate = 6_000_000;
+            }
+          } else if (sender.track?.kind === 'audio') {
+            if (params.encodings && params.encodings[0]) {
+              params.encodings[0].maxBitrate = 128_000;
+            }
           }
-          videoSender.setParameters(params).catch(() => {});
+          sender.setParameters(params).catch(() => {});
         } catch {
           // browser may not support all parameters
         }
-      }
+      });
 
       pc.onicecandidate = (event) => {
         if (event.candidate && socketRef.current) {
@@ -346,6 +362,7 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
         localScreenStreamRef.current = null;
       }
       setLocalScreenStream(null);
+      setLocalShareKind(null);
 
       Array.from(screenSendPeersRef.current.keys()).forEach((viewerId) => {
         closeScreenSendPeer(viewerId);
@@ -631,14 +648,25 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
           };
 
           pc.ontrack = (event) => {
-            const incomingStream = event.streams?.[0] || new MediaStream([event.track]);
-            setRemoteScreenStreams((prev) => {
-              const existing = prev[from];
-              if (existing && existing.id === incomingStream.id) {
-                return { ...prev, [from]: existing };
-              }
-              return { ...prev, [from]: incomingStream };
-            });
+            // Always merge video & audio tracks into one persistent MediaStream per sharer
+            // so arriving audio never overwrites video (or fails to trigger a React update).
+            let merged = remoteScreenStreamObjsRef.current.get(from);
+            if (!merged) {
+              merged = new MediaStream();
+              remoteScreenStreamObjsRef.current.set(from, merged);
+            }
+            const track = event.track;
+            const alreadyAdded = merged.getTracks().some((t) => t.id === track.id);
+            if (!alreadyAdded) {
+              merged
+                .getTracks()
+                .filter((t) => t.kind === track.kind && t.readyState === 'ended')
+                .forEach((t) => merged.removeTrack(t));
+              merged.addTrack(track);
+            }
+            // Ensure late-arriving audio tracks trigger UI re-render in ScreenShareStage
+            setRemoteScreenStreams((prev) => ({ ...prev, [from]: merged }));
+            setRemoteStreamVersion((v) => v + 1);
           };
 
           pc.onconnectionstatechange = () => {
@@ -839,41 +867,24 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
     });
   }, [deafened, muted, voiceJoined]);
 
-  const handleToggleScreenShare = useCallback(async () => {
-    if (localScreenStreamRef.current) {
-      stopScreenShare(true);
-      pushToast('Stopped sharing screen', 'info', 2000);
-      return;
-    }
-
-    if (!navigator.mediaDevices?.getDisplayMedia) {
-      pushToast('Screen sharing is not supported in this browser.', 'error');
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: {
-          frameRate: { ideal: 60, max: 60 },
-        },
-        audio: true,
-      });
-
+  const publishLocalBroadcastStream = useCallback(
+    (stream, kind) => {
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
         try {
-          videoTrack.contentHint = 'motion';
+          videoTrack.contentHint = kind === 'screen' ? 'motion' : 'detail';
         } catch {
           // ignore
         }
         videoTrack.onended = () => {
           stopScreenShare(true);
-          pushToast('Screen sharing ended', 'info', 2000);
+          pushToast(kind === 'camera' ? 'Camera sharing ended' : 'Screen sharing ended', 'info', 2000);
         };
       }
 
       localScreenStreamRef.current = stream;
       setLocalScreenStream(stream);
+      setLocalShareKind(kind);
       setSelectedSharerId(selfIdRef.current);
 
       // Switch room to Screen Share mode so everyone sees it
@@ -890,22 +901,152 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
           sendScreenOfferTo(p.id);
         }
       });
+    },
+    [mode, stopScreenShare, sendScreenOfferTo, pushToast]
+  );
+
+  const handleStartCameraShare = useCallback(
+    async (facingOverride) => {
+      if (localScreenStreamRef.current) {
+        stopScreenShare(true);
+        pushToast('Stopped sharing', 'info', 2000);
+        return;
+      }
+
+      if (!canCameraShare) {
+        pushToast('Camera sharing is not supported in this browser.', 'error');
+        return;
+      }
+
+      const desiredFacing = facingOverride || cameraFacing;
+      try {
+        let stream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: desiredFacing },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              frameRate: { ideal: 30, max: 60 },
+            },
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        }
+
+        publishLocalBroadcastStream(stream, 'camera');
+        pushToast('Sharing live camera stream with audio!', 'success', 2500);
+      } catch (err) {
+        if (err?.name !== 'NotAllowedError') {
+          console.error('[SyncStream] Camera share failed:', err);
+          pushToast('Could not access camera. Check camera permissions.', 'error');
+        }
+      }
+    },
+    [canCameraShare, cameraFacing, publishLocalBroadcastStream, stopScreenShare, pushToast]
+  );
+
+  const handleFlipCamera = useCallback(async () => {
+    if (localShareKind !== 'camera' || !localScreenStreamRef.current) return;
+    const nextFacing = cameraFacing === 'environment' ? 'user' : 'environment';
+    try {
+      const newStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: nextFacing }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      const newVideoTrack = newStream.getVideoTracks()[0];
+      if (!newVideoTrack) return;
+
+      const oldStream = localScreenStreamRef.current;
+      const oldVideoTrack = oldStream.getVideoTracks()[0];
+      if (oldVideoTrack) {
+        oldVideoTrack.onended = null;
+        oldVideoTrack.stop();
+        oldStream.removeTrack(oldVideoTrack);
+      }
+      oldStream.addTrack(newVideoTrack);
+      newVideoTrack.onended = () => {
+        stopScreenShare(true);
+        pushToast('Camera sharing ended', 'info', 2000);
+      };
+
+      // Hot-swap video track on every active viewer PeerConnection (zero renegotiation!)
+      screenSendPeersRef.current.forEach((pc) => {
+        const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) sender.replaceTrack(newVideoTrack).catch(() => {});
+      });
+
+      setCameraFacing(nextFacing);
+      setLocalScreenStream(new MediaStream(oldStream.getTracks()));
+    } catch {
+      pushToast('Could not switch camera on this device.', 'error', 2500);
+    }
+  }, [localShareKind, cameraFacing, stopScreenShare, pushToast]);
+
+  const handleToggleScreenShare = useCallback(async () => {
+    if (localScreenStreamRef.current) {
+      stopScreenShare(true);
+      pushToast('Stopped sharing', 'info', 2000);
+      return;
+    }
+
+    // Mobile browsers don't support getDisplayMedia — use Camera Share instead!
+    if (!canScreenShare) {
+      pushToast(
+        'Mobile browsers block screen capture. Starting Camera Share instead — or use Watch Party to upload a video!',
+        'info',
+        4500
+      );
+      await handleStartCameraShare();
+      return;
+    }
+
+    try {
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: {
+            frameRate: { ideal: 60, max: 60 },
+          },
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 2,
+          },
+          systemAudio: 'include',
+        });
+      } catch (constraintErr) {
+        if (constraintErr?.name === 'NotAllowedError') throw constraintErr;
+        // Fallback for browsers that reject advanced display audio constraints
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: 60 },
+          audio: true,
+        });
+      }
+
+      publishLocalBroadcastStream(stream, 'screen');
 
       const hasAudio = stream.getAudioTracks().length > 0;
       pushToast(
         hasAudio
           ? 'Sharing screen at 60 FPS with audio!'
-          : 'Sharing screen (tip: enable tab/system audio in the picker).',
-        'success',
-        3500
+          : 'No audio captured! Re-share a Chrome Tab or Entire Screen and check "Also share audio".',
+        hasAudio ? 'success' : 'info',
+        hasAudio ? 3000 : 5500
       );
     } catch (err) {
       if (err?.name !== 'NotAllowedError') {
         console.error('[SyncStream] Screen share failed:', err);
-        pushToast('Failed to start screen sharing.', 'error');
+        pushToast('Failed to start screen sharing on this browser.', 'error');
       }
     }
-  }, [mode, stopScreenShare, sendScreenOfferTo, pushToast]);
+  }, [canScreenShare, handleStartCameraShare, publishLocalBroadcastStream, stopScreenShare, pushToast]);
 
   const handleSwitchMode = useCallback((nextMode) => {
     if (nextMode !== 'screen' && nextMode !== 'watch') return;
@@ -1071,20 +1212,27 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
               selectedSharerId={selectedSharerId}
               onSelectSharer={setSelectedSharerId}
               localStream={localScreenStream}
+              localShareKind={localShareKind}
               remoteStreams={remoteScreenStreams}
+              remoteStreamVersion={remoteStreamVersion}
               participants={participants}
               selfId={selfId}
               deafened={deafened}
+              canScreenShare={canScreenShare}
+              canCameraShare={canCameraShare}
               theaterMode={theaterMode}
               isFullscreen={isFullscreen}
               onToggleTheater={handleToggleTheater}
               onToggleFullscreen={handleToggleFullscreen}
               onStartShare={handleToggleScreenShare}
+              onStartCameraShare={() => handleStartCameraShare()}
+              onFlipCamera={handleFlipCamera}
               onStopShare={() => stopScreenShare(true)}
               onSwitchToWatch={() => handleSwitchMode('watch')}
             />
           ) : (
             <WatchPartyStage
+              roomId={roomId}
               watchState={watchState}
               isHost={isHost}
               hostName={hostParticipant?.name}
@@ -1098,6 +1246,7 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
               onToggleHostOnly={handleToggleHostOnly}
               onRequestResync={handleRequestResync}
               onHostHeartbeat={handleHostHeartbeat}
+              onNotify={pushToast}
             />
           )}
         </main>
@@ -1136,6 +1285,8 @@ export default function RoomPage({ roomId, displayName, onLeave }) {
           muted={muted}
           deafened={deafened}
           isSharing={isSharing}
+          canScreenShare={canScreenShare}
+          shareKind={localShareKind}
           mode={mode}
           activeSharersCount={sharerIds.length}
           theaterMode={theaterMode}

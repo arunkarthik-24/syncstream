@@ -12,10 +12,69 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3001;
 const CLIENT_DIST = path.resolve(__dirname, '../client/dist');
+const UPLOADS_DIR = path.resolve(__dirname, 'uploads');
+const CHUNK_SIZE_LIMIT = 15 * 1024 * 1024; // 15 MB per chunk (well under Cloudflare 100 MB limit)
+const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES) || 2 * 1024 * 1024 * 1024; // 2 GB max file
+const UPLOAD_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+// Track in-progress chunked uploads and completed uploaded files
+/** @type {Map<string, any>} */
+const pendingUploads = new Map();
+/** @type {Map<string, any>} */
+const completedUploads = new Map();
+
+const ALLOWED_VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogg', '.ogv', '.mkv']);
+const MIME_BY_EXT = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.ogg': 'video/ogg',
+  '.ogv': 'video/ogg',
+  '.mkv': 'video/x-matroska',
+};
+
+function safeDeleteFile(filePath) {
+  if (!filePath) return;
+  fs.promises.unlink(filePath).catch(() => {});
+}
+
+function removeUploadedFile(fileId) {
+  if (!fileId) return;
+  const meta = completedUploads.get(fileId);
+  if (meta) {
+    completedUploads.delete(fileId);
+    safeDeleteFile(meta.filePath);
+  }
+}
+
+function extractUploadIdFromUrl(url) {
+  if (typeof url !== 'string') return null;
+  const match = url.match(/^\/api\/uploads\/([a-zA-Z0-9-]+)$/);
+  return match ? match[1] : null;
+}
+
+// Periodically purge abandoned pending uploads and expired completed files
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, info] of pendingUploads.entries()) {
+    if (now - info.updatedAt > 30 * 60 * 1000) {
+      pendingUploads.delete(id);
+      safeDeleteFile(info.tempPath);
+    }
+  }
+  for (const [id, info] of completedUploads.entries()) {
+    if (now - info.createdAt > UPLOAD_TTL_MS) {
+      removeUploadedFile(id);
+    }
+  }
+}, 15 * 60 * 1000).unref();
 
 const app = express();
 app.use(cors({ origin: true, credentials: true }));
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 
 const server = http.createServer(app);
 const io = new Server(server, {
@@ -80,10 +139,15 @@ function sanitizeName(raw) {
   return cleaned || 'Guest';
 }
 
-function isSafeHttpUrl(raw) {
+function isSafeVideoUrl(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return false;
+  const trimmed = raw.trim();
+  const uploadId = extractUploadIdFromUrl(trimmed);
+  if (uploadId) {
+    return completedUploads.has(uploadId);
+  }
   try {
-    const parsed = new URL(raw.trim());
+    const parsed = new URL(trimmed);
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';
   } catch {
     return false;
@@ -182,6 +246,12 @@ function handleUserLeave(socket) {
   pushSystemMessage(room, `${participant.name} left the room`);
 
   if (room.participants.size === 0) {
+    // Clean up any uploaded video belonging to this room
+    const uploadId = extractUploadIdFromUrl(room.watchParty?.url);
+    if (uploadId) removeUploadedFile(uploadId);
+    for (const [id, info] of completedUploads.entries()) {
+      if (info.roomId === room.id) removeUploadedFile(id);
+    }
     rooms.delete(roomId);
     return;
   }
@@ -228,6 +298,193 @@ app.get('/api/rooms/:roomId', (req, res) => {
     mode: room.mode,
     activeSharers: room.screenSharers.size,
   });
+});
+
+// ---- Chunked Video Upload & Range Streaming (Watch Party) ----
+// Uploads in small chunks so large files work smoothly through Cloudflare Quick Tunnel (100 MB body limit).
+app.post('/api/uploads/init', (req, res) => {
+  const { fileName, fileSize, contentType, roomId: rawRoomId } = req.body || {};
+  const size = Number(fileSize);
+
+  if (!fileName || typeof fileName !== 'string') {
+    return res.status(400).json({ error: 'Missing file name.' });
+  }
+  if (!Number.isFinite(size) || size <= 0) {
+    return res.status(400).json({ error: 'Invalid file size.' });
+  }
+  if (size > MAX_UPLOAD_BYTES) {
+    return res.status(413).json({
+      error: `File is too large. Maximum size is ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB.`,
+    });
+  }
+
+  const ext = path.extname(fileName).toLowerCase() || '.mp4';
+  if (!ALLOWED_VIDEO_EXTS.has(ext) && !(typeof contentType === 'string' && contentType.startsWith('video/'))) {
+    return res.status(400).json({
+      error: 'Unsupported file type. Please upload an MP4, WebM, MOV, M4V, OGG, or MKV video.',
+    });
+  }
+
+  const safeExt = ALLOWED_VIDEO_EXTS.has(ext) ? ext : '.mp4';
+  const uploadId = crypto.randomUUID();
+  const tempPath = path.join(UPLOADS_DIR, `${uploadId}.part`);
+  const finalPath = path.join(UPLOADS_DIR, `${uploadId}${safeExt}`);
+  const mimeType =
+    (typeof contentType === 'string' && contentType.startsWith('video/') ? contentType : null) ||
+    MIME_BY_EXT[safeExt] ||
+    'video/mp4';
+
+  const cleanTitle = path.basename(fileName, ext).replace(/[_-]+/g, ' ').trim().slice(0, 80) || 'Uploaded Video';
+
+  pendingUploads.set(uploadId, {
+    uploadId,
+    roomId: normalizeRoomId(rawRoomId || ''),
+    fileName: cleanTitle,
+    ext: safeExt,
+    mimeType,
+    expectedSize: size,
+    receivedBytes: 0,
+    tempPath,
+    finalPath,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+
+  // Ensure empty temp file exists
+  fs.writeFileSync(tempPath, Buffer.alloc(0));
+
+  return res.status(201).json({
+    uploadId,
+    chunkSize: 5 * 1024 * 1024, // 5 MB chunks
+  });
+});
+
+app.put(
+  '/api/uploads/:uploadId/chunk',
+  express.raw({ type: '*/*', limit: CHUNK_SIZE_LIMIT }),
+  (req, res) => {
+    const { uploadId } = req.params;
+    const info = pendingUploads.get(uploadId);
+    if (!info) {
+      return res.status(404).json({ error: 'Upload session not found or expired.' });
+    }
+
+    const chunk = req.body;
+    if (!Buffer.isBuffer(chunk) || chunk.length === 0) {
+      return res.status(400).json({ error: 'Empty chunk received.' });
+    }
+    if (info.receivedBytes + chunk.length > info.expectedSize + 1024 * 1024) {
+      pendingUploads.delete(uploadId);
+      safeDeleteFile(info.tempPath);
+      return res.status(400).json({ error: 'Uploaded data exceeded declared file size.' });
+    }
+
+    const offset = Number(req.query.offset);
+    try {
+      const fd = fs.openSync(info.tempPath, 'r+');
+      try {
+        const writePos = Number.isFinite(offset) && offset >= 0 ? offset : info.receivedBytes;
+        fs.writeSync(fd, chunk, 0, chunk.length, writePos);
+        info.receivedBytes = Math.max(info.receivedBytes, writePos + chunk.length);
+      } finally {
+        fs.closeSync(fd);
+      }
+      info.updatedAt = Date.now();
+      return res.json({ ok: true, receivedBytes: info.receivedBytes });
+    } catch (err) {
+      console.error('[SyncStream] Chunk write error:', err);
+      return res.status(500).json({ error: 'Failed to save video chunk.' });
+    }
+  }
+);
+
+app.post('/api/uploads/:uploadId/complete', (req, res) => {
+  const { uploadId } = req.params;
+  const info = pendingUploads.get(uploadId);
+  if (!info) {
+    return res.status(404).json({ error: 'Upload session not found or expired.' });
+  }
+
+  try {
+    fs.renameSync(info.tempPath, info.finalPath);
+    const stat = fs.statSync(info.finalPath);
+    pendingUploads.delete(uploadId);
+
+    const meta = {
+      fileId: uploadId,
+      roomId: info.roomId,
+      title: info.fileName,
+      mimeType: info.mimeType,
+      filePath: info.finalPath,
+      size: stat.size,
+      createdAt: Date.now(),
+    };
+    completedUploads.set(uploadId, meta);
+
+    return res.json({
+      ok: true,
+      fileId: uploadId,
+      url: `/api/uploads/${uploadId}`,
+      title: meta.title,
+      size: meta.size,
+      mimeType: meta.mimeType,
+    });
+  } catch (err) {
+    console.error('[SyncStream] Upload complete error:', err);
+    pendingUploads.delete(uploadId);
+    safeDeleteFile(info.tempPath);
+    return res.status(500).json({ error: 'Failed to finalize video upload.' });
+  }
+});
+
+app.delete('/api/uploads/:uploadId', (req, res) => {
+  const { uploadId } = req.params;
+  const pending = pendingUploads.get(uploadId);
+  if (pending) {
+    pendingUploads.delete(uploadId);
+    safeDeleteFile(pending.tempPath);
+  }
+  removeUploadedFile(uploadId);
+  return res.json({ ok: true });
+});
+
+// Range-enabled streaming endpoint so seeking works smoothly on desktop & mobile (including iOS Safari)
+app.get('/api/uploads/:fileId', (req, res) => {
+  const { fileId } = req.params;
+  const meta = completedUploads.get(fileId);
+  if (!meta || !fs.existsSync(meta.filePath)) {
+    return res.status(404).json({ error: 'Video not found or expired.' });
+  }
+
+  const stat = fs.statSync(meta.filePath);
+  const fileSize = stat.size;
+  const range = req.headers.range;
+
+  res.setHeader('Content-Type', meta.mimeType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+
+  if (range) {
+    const match = range.match(/bytes=(\d*)-(\d*)/);
+    if (!match) {
+      res.setHeader('Content-Range', `bytes */${fileSize}`);
+      return res.status(416).end();
+    }
+    const start = match[1] ? parseInt(match[1], 10) : 0;
+    const end = match[2] ? Math.min(parseInt(match[2], 10), fileSize - 1) : fileSize - 1;
+    if (start >= fileSize || start > end) {
+      res.setHeader('Content-Range', `bytes */${fileSize}`);
+      return res.status(416).end();
+    }
+    const chunkSize = end - start + 1;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+    res.setHeader('Content-Length', chunkSize);
+    fs.createReadStream(meta.filePath, { start, end }).pipe(res);
+  } else {
+    res.setHeader('Content-Length', fileSize);
+    fs.createReadStream(meta.filePath).pipe(res);
+  }
 });
 
 // Socket.io Real-time Handling
@@ -465,9 +722,16 @@ io.on('connection', (socket) => {
       return;
     }
 
-    if (!isSafeHttpUrl(url) || (type !== 'youtube' && type !== 'video')) {
+    if (!isSafeVideoUrl(url) || (type !== 'youtube' && type !== 'video')) {
       socket.emit('room:error', { message: 'Invalid video URL.' });
       return;
+    }
+
+    // If replacing a previous uploaded video with a different one, free disk space
+    const prevUploadId = extractUploadIdFromUrl(room.watchParty?.url);
+    const nextUploadId = extractUploadIdFromUrl(url.trim());
+    if (prevUploadId && prevUploadId !== nextUploadId) {
+      removeUploadedFile(prevUploadId);
     }
 
     const cleanTitle = typeof title === 'string' ? title.trim().slice(0, 120) : '';
@@ -616,6 +880,9 @@ server.listen(PORT, '0.0.0.0', () => {
 });
 
 function shutdown() {
+  // Clean up temporary uploaded files on graceful shutdown
+  for (const [, info] of pendingUploads.entries()) safeDeleteFile(info.tempPath);
+  for (const [, info] of completedUploads.entries()) safeDeleteFile(info.filePath);
   io.close(() => {
     server.close(() => process.exit(0));
   });

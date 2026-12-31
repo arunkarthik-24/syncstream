@@ -3,6 +3,8 @@ import {
   Film,
   Link2,
   Play,
+  Upload,
+  X,
   RefreshCw,
   Crown,
   Lock,
@@ -17,11 +19,51 @@ import {
 } from 'lucide-react';
 import { extractYouTubeId, parseWatchUrl, formatTime } from '../utils/videoUrl.js';
 import { loadYouTubeApi } from '../utils/youtubeApi.js';
+import { formatBytes } from '../utils/device.js';
 
 const SAMPLE_MP4 =
   'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4';
 
+const DEFAULT_CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB (safe under Cloudflare's 100 MB request cap)
+
+function uploadChunkWithProgress(url, blob, onProgress, abortRef) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    abortRef.current = () => xhr.abort();
+    xhr.open('PUT', url, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(e.loaded);
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText));
+        } catch {
+          resolve({ ok: true });
+        }
+      } else {
+        let message = `Upload failed (HTTP ${xhr.status}).`;
+        try {
+          const err = JSON.parse(xhr.responseText);
+          if (err?.error) message = err.error;
+        } catch {
+          // ignore
+        }
+        reject(new Error(message));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error('Network error while uploading video.'));
+    xhr.onabort = () => reject(new Error('Upload cancelled.'));
+    xhr.send(blob);
+  });
+}
+
 export default function WatchPartyStage({
+  roomId,
   watchState,
   isHost,
   hostName,
@@ -35,12 +77,20 @@ export default function WatchPartyStage({
   onToggleHostOnly,
   onRequestResync,
   onHostHeartbeat,
+  onNotify,
 }) {
   const [urlInput, setUrlInput] = useState('');
   const [inputError, setInputError] = useState('');
   const [syncBadge, setSyncBadge] = useState('synced'); // 'synced' | 'syncing' | 'drift'
   const [videoError, setVideoError] = useState('');
   const [ytLoading, setYtLoading] = useState(false);
+
+  // Upload state
+  const [uploadState, setUploadState] = useState(null); // { fileName, loaded, total, percent, status }
+  const fileInputRef = useRef(null);
+  const uploadAbortRef = useRef(null);
+  const uploadCancelledRef = useRef(false);
+  const activeUploadIdRef = useRef(null);
 
   const htmlVideoRef = useRef(null);
   const ytContainerRef = useRef(null);
@@ -61,6 +111,7 @@ export default function WatchPartyStage({
   const canControl = !watchState.hostOnly || isHost;
   const activeUrl = watchState.url || '';
   const activeType = watchState.type || null;
+  const isUploadedVideo = activeUrl.startsWith('/api/uploads/');
   const ytVideoId = activeType === 'youtube' ? extractYouTubeId(activeUrl) : null;
 
   // Guard helper so applying a remote event never echoes back to Socket.io
@@ -77,6 +128,7 @@ export default function WatchPartyStage({
   useEffect(() => {
     return () => {
       if (remoteTimerRef.current) clearTimeout(remoteTimerRef.current);
+      if (uploadAbortRef.current) uploadAbortRef.current();
       if (ytPlayerRef.current) {
         try {
           ytPlayerRef.current.destroy();
@@ -166,6 +218,11 @@ export default function WatchPartyStage({
     [getExpectedTime, markApplyingRemote]
   );
 
+  // Clear stale video errors when switching to a new URL
+  useEffect(() => {
+    setVideoError('');
+  }, [activeUrl]);
+
   // Mute / deafen handling for HTML5 video & YouTube
   useEffect(() => {
     if (htmlVideoRef.current) {
@@ -204,7 +261,6 @@ export default function WatchPartyStage({
       .then((YT) => {
         if (cancelled || !ytContainerRef.current) return;
 
-        // If player already exists for another video, loadVideoById seamlessly
         if (ytPlayerRef.current && ytReadyRef.current) {
           markApplyingRemote(900);
           ytPlayerRef.current.loadVideoById({
@@ -224,7 +280,6 @@ export default function WatchPartyStage({
           return;
         }
 
-        // Create fresh mount div inside container (YT replaces the element with an iframe)
         ytContainerRef.current.innerHTML = '';
         const mount = document.createElement('div');
         mount.style.width = '100%';
@@ -330,7 +385,7 @@ export default function WatchPartyStage({
     }
   }, [watchState.syncNonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // YouTube seek detection poll (YT API has no native onSeek event)
+  // YouTube seek detection poll
   useEffect(() => {
     if (activeType !== 'youtube') return;
     const id = setInterval(() => {
@@ -399,6 +454,128 @@ export default function WatchPartyStage({
     });
   };
 
+  const handleCancelUpload = () => {
+    uploadCancelledRef.current = true;
+    uploadAbortRef.current?.();
+    const id = activeUploadIdRef.current;
+    if (id) {
+      fetch(`/api/uploads/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+      activeUploadIdRef.current = null;
+    }
+    setUploadState(null);
+  };
+
+  const handleFileSelected = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = ''; // allow selecting same file again
+    if (!file) return;
+
+    if (!canControl) {
+      setInputError('Only the host can upload a video right now.');
+      return;
+    }
+
+    setInputError('');
+    setVideoError('');
+    uploadCancelledRef.current = false;
+
+    setUploadState({
+      fileName: file.name,
+      loaded: 0,
+      total: file.size,
+      percent: 0,
+      status: 'Preparing upload...',
+    });
+
+    let uploadId = null;
+    try {
+      const initRes = await fetch('/api/uploads/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name,
+          fileSize: file.size,
+          contentType: file.type || 'video/mp4',
+          roomId,
+        }),
+      });
+
+      const initData = await initRes.json().catch(() => ({}));
+      if (!initRes.ok) {
+        throw new Error(initData?.error || 'Could not start video upload.');
+      }
+
+      uploadId = initData.uploadId;
+      activeUploadIdRef.current = uploadId;
+      const chunkSize = initData.chunkSize || DEFAULT_CHUNK_SIZE;
+
+      let offset = 0;
+      while (offset < file.size) {
+        if (uploadCancelledRef.current) throw new Error('Upload cancelled.');
+        const end = Math.min(offset + chunkSize, file.size);
+        const chunk = file.slice(offset, end);
+
+        const baseLoaded = offset;
+        await uploadChunkWithProgress(
+          `/api/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`,
+          chunk,
+          (chunkLoaded) => {
+            const loaded = Math.min(file.size, baseLoaded + chunkLoaded);
+            const percent = Math.round((loaded / file.size) * 100);
+            setUploadState({
+              fileName: file.name,
+              loaded,
+              total: file.size,
+              percent,
+              status: 'Uploading...',
+            });
+          },
+          uploadAbortRef
+        );
+
+        offset = end;
+      }
+
+      setUploadState({
+        fileName: file.name,
+        loaded: file.size,
+        total: file.size,
+        percent: 100,
+        status: 'Processing...',
+      });
+
+      const completeRes = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
+        method: 'POST',
+      });
+      const completeData = await completeRes.json().catch(() => ({}));
+      if (!completeRes.ok) {
+        throw new Error(completeData?.error || 'Failed to finalize uploaded video.');
+      }
+
+      activeUploadIdRef.current = null;
+      uploadAbortRef.current = null;
+      setUploadState(null);
+
+      onLoadVideo({
+        type: 'video',
+        url: completeData.url,
+        title: completeData.title || file.name,
+      });
+      onNotify?.(`Uploaded "${completeData.title || file.name}" for everyone!`, 'success', 3000);
+    } catch (err) {
+      if (uploadId) {
+        fetch(`/api/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }).catch(() => {});
+      }
+      activeUploadIdRef.current = null;
+      uploadAbortRef.current = null;
+      setUploadState(null);
+
+      if (!uploadCancelledRef.current) {
+        setInputError(err?.message || 'Video upload failed.');
+      }
+    }
+  };
+
   // HTML5 video handlers
   const handleHtmlPlay = () => {
     if (isApplyingRemoteRef.current || !htmlVideoRef.current) return;
@@ -433,41 +610,70 @@ export default function WatchPartyStage({
     onSyncAction('rate', htmlVideoRef.current.currentTime, htmlVideoRef.current.playbackRate);
   };
 
+  const isUploading = Boolean(uploadState);
+
   return (
-    <div className="flex h-full w-full flex-col gap-3">
-      {/* Top URL & Sync Control Bar */}
-      <div className="flex flex-col gap-2 rounded-2xl border border-white/[0.06] bg-[#2b2d31] p-2.5 sm:flex-row sm:items-center">
-        <form onSubmit={handleLoadSubmit} className="flex min-w-0 flex-1 items-center gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-[#1e1f22] px-3 py-2 focus-within:ring-2 focus-within:ring-[#5865f2]/50">
-            <Link2 className="h-4 w-4 shrink-0 text-[#949ba4]" />
-            <input
-              type="text"
-              value={urlInput}
-              onChange={(e) => {
-                setUrlInput(e.target.value);
-                if (inputError) setInputError('');
-              }}
-              placeholder={
-                canControl
-                  ? 'Paste a YouTube URL or direct .mp4 video link...'
-                  : 'Host-only control is enabled'
-              }
-              disabled={!canControl}
-              className="min-w-0 flex-1 bg-transparent text-sm text-[#f2f3f5] placeholder-[#6d6f78] outline-none disabled:cursor-not-allowed disabled:opacity-60"
-            />
-          </div>
+    <div className="flex h-full w-full flex-col gap-2.5 sm:gap-3">
+      {/* Hidden file picker for video uploads */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*,.mp4,.webm,.mov,.m4v,.ogg,.ogv,.mkv"
+        onChange={handleFileSelected}
+        className="hidden"
+      />
+
+      {/* Top URL, Upload & Sync Control Bar */}
+      <div className="flex flex-col gap-2 rounded-2xl border border-white/[0.06] bg-[#2b2d31] p-2.5 lg:flex-row lg:items-center">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:flex-nowrap">
+          <form onSubmit={handleLoadSubmit} className="flex min-w-0 flex-1 items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-[#1e1f22] px-3 py-2 focus-within:ring-2 focus-within:ring-[#5865f2]/50">
+              <Link2 className="h-4 w-4 shrink-0 text-[#949ba4]" />
+              <input
+                type="text"
+                value={urlInput}
+                onChange={(e) => {
+                  setUrlInput(e.target.value);
+                  if (inputError) setInputError('');
+                }}
+                placeholder={
+                  canControl
+                    ? 'Paste YouTube or .mp4 URL...'
+                    : 'Host-only control is enabled'
+                }
+                disabled={!canControl}
+                className="min-w-0 flex-1 bg-transparent text-sm text-[#f2f3f5] placeholder-[#6d6f78] outline-none disabled:cursor-not-allowed disabled:opacity-60"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={!canControl || !urlInput.trim()}
+              className="flex shrink-0 items-center gap-1.5 rounded-xl bg-[#5865f2] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#4752c4] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Load
+            </button>
+          </form>
+
+          {/* Upload Video Button */}
           <button
-            type="submit"
-            disabled={!canControl || !urlInput.trim()}
-            className="flex shrink-0 items-center gap-1.5 rounded-xl bg-[#5865f2] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#4752c4] disabled:cursor-not-allowed disabled:opacity-50"
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={!canControl || isUploading}
+            title="Upload a video file from your device or phone to watch together"
+            className="flex shrink-0 items-center gap-1.5 rounded-xl bg-[#23a559] px-3.5 py-2 text-xs font-semibold text-white shadow shadow-[#23a559]/20 transition hover:bg-[#1e8e4c] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <Play className="h-3.5 w-3.5" />
-            Load
+            {isUploading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+            <span>Upload</span>
           </button>
-        </form>
+        </div>
 
         {/* Sync Status & Host Controls */}
-        <div className="flex items-center justify-between gap-2 sm:justify-end">
+        <div className="flex items-center justify-between gap-2 lg:justify-end">
           <div
             className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold ${
               syncBadge === 'syncing'
@@ -489,57 +695,96 @@ export default function WatchPartyStage({
               {syncBadge === 'syncing'
                 ? 'Syncing...'
                 : watchState.updatedByName
-                ? `Synced`
+                ? 'Synced'
                 : 'Ready'}
             </span>
           </div>
 
-          {activeUrl && (
-            <button
-              type="button"
-              onClick={onRequestResync}
-              title="Resync playback with room"
-              className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#1e1f22] px-2.5 py-1.5 text-[11px] font-semibold text-[#dbdee1] transition hover:bg-[#3f4147] hover:text-white"
-            >
-              <RefreshCw className="h-3 w-3" />
-              <span className="hidden xl:inline">Resync</span>
-            </button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {activeUrl && (
+              <button
+                type="button"
+                onClick={onRequestResync}
+                title="Resync playback with room"
+                className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#1e1f22] px-2.5 py-1.5 text-[11px] font-semibold text-[#dbdee1] transition hover:bg-[#3f4147] hover:text-white"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span className="hidden xl:inline">Resync</span>
+              </button>
+            )}
 
-          {isHost ? (
-            <button
-              type="button"
-              onClick={() => onToggleHostOnly(!watchState.hostOnly)}
-              title={
-                watchState.hostOnly
-                  ? 'Host-only mode ON — Click to allow everyone'
-                  : 'Everyone can control — Click for host-only'
-              }
-              className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
-                watchState.hostOnly
-                  ? 'border-[#f0b232]/40 bg-[#f0b232]/15 text-[#f0b232]'
-                  : 'border-white/[0.08] bg-[#1e1f22] text-[#b5bac1] hover:text-white'
-              }`}
-            >
-              {watchState.hostOnly ? (
-                <Lock className="h-3 w-3" />
-              ) : (
-                <Unlock className="h-3 w-3" />
-              )}
-              <span className="hidden xl:inline">
-                {watchState.hostOnly ? 'Host Only' : 'Open'}
-              </span>
-            </button>
-          ) : (
-            watchState.hostOnly && (
-              <span className="flex items-center gap-1 rounded-lg bg-[#f0b232]/15 px-2.5 py-1.5 text-[11px] font-semibold text-[#f0b232]">
-                <Crown className="h-3 w-3" />
-                Host Control
-              </span>
-            )
-          )}
+            {isHost ? (
+              <button
+                type="button"
+                onClick={() => onToggleHostOnly(!watchState.hostOnly)}
+                title={
+                  watchState.hostOnly
+                    ? 'Host-only mode ON — Click to allow everyone'
+                    : 'Everyone can control — Click for host-only'
+                }
+                className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                  watchState.hostOnly
+                    ? 'border-[#f0b232]/40 bg-[#f0b232]/15 text-[#f0b232]'
+                    : 'border-white/[0.08] bg-[#1e1f22] text-[#b5bac1] hover:text-white'
+                }`}
+              >
+                {watchState.hostOnly ? (
+                  <Lock className="h-3 w-3" />
+                ) : (
+                  <Unlock className="h-3 w-3" />
+                )}
+                <span className="hidden xl:inline">
+                  {watchState.hostOnly ? 'Host Only' : 'Open'}
+                </span>
+              </button>
+            ) : (
+              watchState.hostOnly && (
+                <span className="flex items-center gap-1 rounded-lg bg-[#f0b232]/15 px-2.5 py-1.5 text-[11px] font-semibold text-[#f0b232]">
+                  <Crown className="h-3 w-3" />
+                  Host Control
+                </span>
+              )
+            )}
+          </div>
         </div>
       </div>
+
+      {/* Upload Progress Banner */}
+      {uploadState && (
+        <div className="rounded-xl border border-[#5865f2]/40 bg-[#2b2d31] px-3.5 py-2.5 shadow-lg">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <div className="flex min-w-0 items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#5865f2]" />
+              <span className="truncate font-semibold text-white">{uploadState.fileName}</span>
+              <span className="hidden shrink-0 text-[#949ba4] sm:inline">
+                ({formatBytes(uploadState.loaded)} / {formatBytes(uploadState.total)})
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="font-mono font-semibold text-[#9aa3ff]">
+                {uploadState.percent}%
+              </span>
+              <button
+                type="button"
+                onClick={handleCancelUpload}
+                className="rounded p-0.5 text-[#949ba4] transition hover:bg-white/10 hover:text-white"
+                title="Cancel upload"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#1e1f22]">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-[#5865f2] to-[#23a559] transition-all duration-150"
+              style={{ width: `${uploadState.percent}%` }}
+            />
+          </div>
+          <p className="mt-1 text-[10px] text-[#949ba4]">
+            {uploadState.status} • Sent in 5 MB chunks (Cloudflare Tunnel compatible)
+          </p>
+        </div>
+      )}
 
       {inputError && (
         <div className="rounded-xl border border-[#da373c]/40 bg-[#da373c]/15 px-3.5 py-2 text-xs text-[#ffb4b6]">
@@ -558,19 +803,35 @@ export default function WatchPartyStage({
               </div>
               <h2 className="text-xl font-bold text-white">Start a Watch Party</h2>
               <p className="mt-2 text-sm leading-relaxed text-[#949ba4]">
-                Paste any YouTube link or direct MP4 URL above. Every play, pause, and seek stays
-                synced in real time for everyone in the room.
+                Upload a video file from your phone or PC, or paste any YouTube / MP4 link above.
+                Play, pause, and seek stay synced in real time for everyone!
               </p>
 
-              <button
-                type="button"
-                onClick={handleLoadSample}
-                disabled={!canControl}
-                className="mt-6 flex items-center gap-2 rounded-xl border border-white/10 bg-[#2b2d31] px-4 py-2.5 text-sm font-semibold text-[#f2f3f5] transition hover:bg-[#3f4147] active:scale-95 disabled:opacity-50"
-              >
-                <Sparkles className="h-4 w-4 text-[#f0b232]" />
-                Load Sample MP4 Video
-              </button>
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={!canControl || isUploading}
+                  className="flex items-center gap-2 rounded-xl bg-[#23a559] px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-[#23a559]/25 transition hover:bg-[#1e8e4c] active:scale-95 disabled:opacity-50"
+                >
+                  <Upload className="h-4 w-4" />
+                  Upload Video File
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleLoadSample}
+                  disabled={!canControl}
+                  className="flex items-center gap-2 rounded-xl border border-white/10 bg-[#2b2d31] px-4 py-2.5 text-sm font-semibold text-[#f2f3f5] transition hover:bg-[#3f4147] active:scale-95 disabled:opacity-50"
+                >
+                  <Sparkles className="h-4 w-4 text-[#f0b232]" />
+                  Sample MP4
+                </button>
+              </div>
+
+              <p className="mt-4 text-[11px] text-[#6d6f78]">
+                Supports MP4, WebM, MOV, M4V, OGG, MKV (MP4/H.264 works best on mobile &amp; desktop)
+              </p>
             </div>
           </div>
         ) : (
@@ -593,6 +854,7 @@ export default function WatchPartyStage({
                   src={activeUrl}
                   controls={canControl}
                   playsInline
+                  preload="metadata"
                   muted={deafened}
                   onLoadedMetadata={() => applyStateToHtmlVideo(watchStateRef.current, true)}
                   onPlay={handleHtmlPlay}
@@ -601,7 +863,9 @@ export default function WatchPartyStage({
                   onRateChange={handleHtmlRateChange}
                   onError={() =>
                     setVideoError(
-                      'Unable to play this video URL. Make sure it is a direct MP4/WebM link that allows cross-origin playback.'
+                      isUploadedVideo
+                        ? 'Your browser could not decode this video format. Convert to MP4 (H.264/AAC) for universal desktop & mobile playback.'
+                        : 'Unable to play this video URL. Make sure it is a direct MP4/WebM link that allows playback.'
                     )
                   }
                   className="h-full w-full object-contain"
@@ -620,7 +884,7 @@ export default function WatchPartyStage({
             <div className="flex shrink-0 items-center justify-between border-t border-white/[0.06] bg-[#1e1f22] px-3 py-1.5 text-[11px] text-[#949ba4]">
               <div className="flex min-w-0 items-center gap-2">
                 <span className="shrink-0 rounded bg-[#5865f2]/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-[#9aa3ff]">
-                  {activeType === 'youtube' ? 'YouTube' : 'MP4'}
+                  {activeType === 'youtube' ? 'YouTube' : isUploadedVideo ? 'Uploaded' : 'MP4'}
                 </span>
                 <span className="truncate font-medium text-[#dbdee1]">
                   {watchState.title || activeUrl}

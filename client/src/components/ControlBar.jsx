@@ -6,6 +6,7 @@ import {
   HeadphoneOff,
   MonitorUp,
   MonitorOff,
+  Camera,
   Film,
   Link2,
   Check,
@@ -39,7 +40,7 @@ function ControlButton({
       type="button"
       onClick={onClick}
       title={title}
-      className={`group relative flex h-11 items-center justify-center gap-2 rounded-xl border px-3 text-xs font-semibold transition active:scale-95 ${colorClass}`}
+      className={`group relative flex h-10 items-center justify-center gap-2 rounded-xl border px-2.5 text-xs font-semibold transition active:scale-95 sm:h-11 sm:px-3 ${colorClass}`}
       aria-label={title}
     >
       {children}
@@ -58,6 +59,8 @@ export default function ControlBar({
   muted,
   deafened,
   isSharing,
+  canScreenShare = true,
+  shareKind,
   mode,
   activeSharersCount,
   theaterMode,
@@ -72,9 +75,23 @@ export default function ControlBar({
 }) {
   const nextMode = mode === 'screen' ? 'watch' : 'screen';
 
+  const shareTitle = isSharing
+    ? shareKind === 'camera'
+      ? 'Stop Sharing Camera'
+      : 'Stop Sharing Screen'
+    : canScreenShare
+    ? 'Share Screen (60 FPS + Audio)'
+    : 'Share Camera (Screen share not supported on mobile)';
+
+  const shareLabel = isSharing
+    ? 'Stop Sharing'
+    : canScreenShare
+    ? 'Share Screen'
+    : 'Share Cam';
+
   return (
-    <div className="pointer-events-none fixed bottom-4 left-0 right-0 z-30 flex justify-center px-3">
-      <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-white/10 bg-[#1e1f22]/95 p-2 shadow-2xl shadow-black/60 backdrop-blur-xl">
+    <div className="pointer-events-none fixed bottom-3 left-0 right-0 z-30 flex justify-center px-2 sm:bottom-4 sm:px-3">
+      <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/10 bg-[#1e1f22]/95 p-1.5 shadow-2xl shadow-black/60 backdrop-blur-xl sm:gap-2 sm:p-2">
         {/* Mic / Voice */}
         <ControlButton
           onClick={onToggleMic}
@@ -112,17 +129,19 @@ export default function ControlBar({
 
         <div className="mx-0.5 hidden h-6 w-px bg-white/10 sm:block" />
 
-        {/* Share Screen */}
+        {/* Share Screen (or Camera fallback on mobile!) */}
         <ControlButton
           onClick={onToggleScreenShare}
           success={isSharing}
-          title={isSharing ? 'Stop Sharing Screen' : 'Share Screen (60 FPS + Audio)'}
-          label={isSharing ? 'Stop Sharing' : 'Share Screen'}
+          title={shareTitle}
+          label={shareLabel}
         >
           {isSharing ? (
             <MonitorOff className="h-4 w-4" />
-          ) : (
+          ) : canScreenShare ? (
             <MonitorUp className="h-4 w-4" />
+          ) : (
+            <Camera className="h-4 w-4" />
           )}
         </ControlButton>
 
